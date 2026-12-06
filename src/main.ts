@@ -19,6 +19,13 @@ import {
 } from './storage/storage'
 import { JOINT_SPECS } from './ui/jointSpecs'
 import {
+  activatesSelectionToggle,
+  emptyGardenSelectionMessage,
+  gardenWorldLaunchDecision,
+  selectedModuleCount,
+  toggleProjectInWorld,
+} from './ui/moduleSelection'
+import {
   renderBomTableHtml,
   renderParsedTagsHtml,
   renderProjectCardsHtml,
@@ -143,12 +150,70 @@ function showToast(msg: string): void {
 }
 
 function updateWorldModeButtons(): void {
-  const worldCount = projects.filter((project) => project.inWorld).length
+  const worldCount = selectedModuleCount(projects)
   const singleBtn = el<HTMLButtonElement>('btn-single-mode')
   const worldBtn = el<HTMLButtonElement>('btn-world-mode')
   worldBtn.textContent = `Modular Garden World (${worldCount})`
   singleBtn.classList.toggle('active', !state.worldMode)
   worldBtn.classList.toggle('active', state.worldMode)
+}
+
+const WORLD_ENTRY_CONTROLS = [
+  'btn-open-world-builder',
+  'btn-launch-combined-world',
+  'btn-world-mode',
+  'btn-toggle-world-all',
+  'slider-pos-x',
+  'slider-pos-z',
+] as const
+
+function rememberIdleTitle(node: HTMLElement): void {
+  if (node.dataset.idleTitleStored === '1') return
+  node.dataset.idleTitle = node.getAttribute('title') ?? ''
+  node.dataset.idleTitleStored = '1'
+}
+
+function setWorldEntryBlocked(node: HTMLElement, blocked: boolean): void {
+  rememberIdleTitle(node)
+  if (blocked) {
+    node.setAttribute('aria-disabled', 'true')
+    node.setAttribute('aria-describedby', 'world-selection-hint')
+    node.title = emptyGardenSelectionMessage()
+    return
+  }
+  node.removeAttribute('aria-disabled')
+  node.removeAttribute('aria-describedby')
+  const idle = node.dataset.idleTitle ?? ''
+  if (idle) node.title = idle
+  else node.removeAttribute('title')
+}
+
+function syncGardenLaunchControls(): void {
+  const decision = gardenWorldLaunchDecision(projects)
+  const hint = el<HTMLElement>('world-selection-hint')
+  hint.hidden = decision.allowed
+  if (!decision.allowed && decision.message) hint.textContent = decision.message
+  for (const id of WORLD_ENTRY_CONTROLS) setWorldEntryBlocked(el(id), !decision.allowed)
+}
+
+/** True when the click was refused. The buttons stay focusable, so this guard is what blocks the build. */
+function refuseGardenWorldEntry(): boolean {
+  if (gardenWorldLaunchDecision(projects).allowed) return false
+  showToast(emptyGardenSelectionMessage())
+  return true
+}
+
+function applyModuleToggle(id: string, restoreFocus: boolean): void {
+  const before = selectedModuleCount(projects)
+  if (toggleProjectInWorld(projects, id) === undefined) return
+  persistWorld()
+  renderDashboardProjects()
+  if (before > 0 && selectedModuleCount(projects) === 0) showToast(emptyGardenSelectionMessage())
+  if (!restoreFocus) return
+  const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(id)
+    : id.replace(/(["\\])/g, '\\$1')
+  document.querySelector<HTMLButtonElement>(`.module-include-toggle[data-id="${escaped}"]`)?.focus()
 }
 
 function renderStudioModuleList(): void {
@@ -173,23 +238,51 @@ function renderStudioModuleList(): void {
 
 function renderDashboardProjects(): void {
   const container = el<HTMLElement>('project-cards-container')
-  const worldCount = projects.filter((project) => project.inWorld).length
+  const worldCount = selectedModuleCount(projects)
   el('world-selected-count').textContent = `${worldCount} Module${worldCount === 1 ? '' : 's'} Linked`
   el('btn-world-mode').textContent = `Modular Garden World (${worldCount})`
   container.innerHTML = renderProjectCardsHtml(projects)
+  syncGardenLaunchControls()
 
-  container.querySelectorAll<HTMLInputElement>('.toggle-world-check').forEach((checkbox) => {
-    checkbox.addEventListener('change', () => {
-      const project = projects.find((item) => item.id === checkbox.dataset.id)
-      if (!project) return
-      project.inWorld = checkbox.checked
-      persistWorld()
-      renderDashboardProjects()
+  container.querySelectorAll<HTMLElement>('.project-card').forEach((card) => {
+    card.addEventListener('click', (event) => {
+      const target = event.target
+      if (!(target instanceof Element)) return
+      if (target.closest('.open-proj-studio-btn, .module-include-toggle')) return
+      const id = card.dataset.projId
+      if (!id) return
+      applyModuleToggle(id, false)
+    })
+  })
+
+  container.querySelectorAll<HTMLButtonElement>('.module-include-toggle').forEach((button) => {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
+      if (button.dataset.keyboardToggle === '1') {
+        delete button.dataset.keyboardToggle
+        return
+      }
+      const id = button.dataset.id
+      if (!id) return
+      applyModuleToggle(id, event.detail === 0)
+    })
+    button.addEventListener('keydown', (event) => {
+      if (!activatesSelectionToggle(event.key)) return
+      if (event.repeat) {
+        event.preventDefault()
+        return
+      }
+      event.preventDefault()
+      button.dataset.keyboardToggle = '1'
+      const id = button.dataset.id
+      if (!id) return
+      applyModuleToggle(id, true)
     })
   })
 
   container.querySelectorAll<HTMLButtonElement>('.open-proj-studio-btn').forEach((button) => {
-    button.addEventListener('click', () => {
+    button.addEventListener('click', (event) => {
+      event.stopPropagation()
       state.worldMode = false
       updateWorldModeButtons()
       loadProjectIntoState(button.dataset.id ?? '')
@@ -585,6 +678,7 @@ el('btn-select-all-world').addEventListener('click', () => {
 })
 
 function launchCombinedGardenWorld(): void {
+  if (refuseGardenWorldEntry()) return
   state.worldMode = true
   updateWorldModeButtons()
   switchView('studio')
@@ -826,12 +920,14 @@ el('btn-single-mode').addEventListener('click', () => {
   resetCameraFullView()
 })
 el('btn-world-mode').addEventListener('click', () => {
+  if (refuseGardenWorldEntry()) return
   state.worldMode = true
   updateWorldModeButtons()
   rebuildStructure()
   flyCameraTo(new THREE.Vector3(28, 20, 32), new THREE.Vector3(0, 3.5, 0), 700)
 })
 el('btn-toggle-world-all').addEventListener('click', () => {
+  if (refuseGardenWorldEntry()) return
   state.worldMode = !state.worldMode
   updateWorldModeButtons()
   rebuildStructure()
@@ -905,12 +1001,20 @@ el<HTMLInputElement>('slider-postsize').addEventListener('input', (event) => {
   rebuildStructure()
 })
 el<HTMLInputElement>('slider-pos-x').addEventListener('input', (event) => {
+  if (refuseGardenWorldEntry()) {
+    el<HTMLInputElement>('slider-pos-x').value = String(state.offsetX)
+    return
+  }
   state.offsetX = parseFloat(sliderValue(event))
   state.worldMode = true
   updateWorldModeButtons()
   rebuildStructure()
 })
 el<HTMLInputElement>('slider-pos-z').addEventListener('input', (event) => {
+  if (refuseGardenWorldEntry()) {
+    el<HTMLInputElement>('slider-pos-z').value = String(state.offsetZ)
+    return
+  }
   state.offsetZ = parseFloat(sliderValue(event))
   state.worldMode = true
   updateWorldModeButtons()
